@@ -1,19 +1,28 @@
 import { NextResponse } from "next/server";
 import { connectDB } from "../../../../lib/mongodb";
-import User from "../../../../models/User";
+import { readSession } from "../../../../lib/auth";
+import Url from "../../../../models/Url";
 
-export const GET = async (req, { params }) => {
+export async function GET(request, { params }) {
   try {
     await connectDB();
+    const { short } = await params;
+    const record = await Url.findOne({ short });
 
-    const { short } = await params; 
-    const user = await User.findOne({ short });
-
-    if (!user) {
-      return NextResponse.json({ error: "Short URL not found" }, { status: 404 });
+    if (!record) {
+      return NextResponse.json({ error: "Alias not found." }, { status: 404 });
     }
-    return NextResponse.json({ url: user.url });
+
+    if (record.access === "private") {
+      const session = readSession(request);
+      if (!session || !record.ownerId || record.ownerId.toString() !== session.sub) {
+        return NextResponse.json({ error: "This is a private alias. Log in with its owner's account to access it." }, { status: 403 });
+      }
+    }
+
+    return NextResponse.json({ url: record.url, access: record.access });
   } catch (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    console.error("Alias lookup error:", error);
+    return NextResponse.json({ error: "Unable to retrieve this alias." }, { status: 500 });
   }
-};
+}
