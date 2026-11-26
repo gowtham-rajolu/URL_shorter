@@ -1,52 +1,76 @@
+import { randomBytes } from "node:crypto";
 import { NextResponse } from "next/server";
 import { connectDB } from "../../../lib/mongodb";
-import User from "../../../models/User";
+import { readSession } from "../../../lib/auth";
+import Url from "../../../models/Url";
 
-// 🔹 GET: fetch long URL from short code
-export const GET = async (req) => {
+export const runtime = "nodejs";
+
+function isValidDestination(value) {
   try {
-    await connectDB();
-
-    const { searchParams } = new URL(req.url);
-    const short = searchParams.get("short");
-
-    if (!short) {
-      // If no short param, return all URLs (optional)
-      const all = await User.find();
-      return NextResponse.json(all);
-    }
-
-    const found = await User.findOne({ short });
-    if (!found) {
-      return NextResponse.json({ error: "Short URL not found" }, { status: 404 });
-    }
-
-    return NextResponse.json({ url: found.url });
-  } catch (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
   }
-};
+}
 
-// 🔹 POST: create new short URL
-export const POST = async (req) => {
+export async function GET(request) {
   try {
-    await connectDB();
-    const { url, short } = await req.json();
+    const session = readSession(request);
+    if (!session) return NextResponse.json({ error: "Please log in to view your URLs." }, { status: 401 });
 
-    if (!url || !short) {
-      return NextResponse.json({ error: "url and short are required" }, { status: 400 });
+    await connectDB();
+    const urls = await Url.find({ ownerId: session.sub }).sort({ createdAt: -1 }).lean();
+    return NextResponse.json({ urls });
+  } catch (error) {
+    console.error("URL listing error:", error);
+    return NextResponse.json({ error: "Unable to retrieve your URLs." }, { status: 500 });
+  }
+}
+
+export async function POST(request) {
+  try {
+    const { url, short, access = "public" } = await request.json();
+    const session = readSession(request);
+
+    if (typeof url !== "string" || !isValidDestination(url.trim())) {
+      return NextResponse.json({ error: "Enter a valid URL beginning with http:// or https://." }, { status: 400 });
+    }
+    if (!["public", "private"].includes(access)) {
+      return NextResponse.json({ error: "Access must be public or private." }, { status: 400 });
+    }
+    if (access === "private" && !session) {
+      return NextResponse.json({ error: "Please create an account or log in to create a private alias." }, { status: 401 });
     }
 
-    const newUser = new User({ url, short });
-    await newUser.save();
+    const alias = typeof short === "string" && short.trim()
+      ? short.trim()
+      : randomBytes(4).toString("hex");
 
-    return NextResponse.json({ message: "Short URL created", user: newUser });
+    if (!/^[a-zA-Z0-9_-]{3,40}$/.test(alias)) {
+      return NextResponse.json({ error: "Alias must be 3–40 characters and contain only letters, numbers, hyphens or underscores." }, { status: 400 });
+    }
+
+    await connectDB();
+    const created = await Url.create({
+      url: url.trim(),
+      short: alias,
+      access,
+      ownerId: session?.sub || null,
+    });
+
+    return NextResponse.json({
+      message: "Alias created successfully.",
+      short: created.short,
+      access: created.access,
+      url: created.url,
+    }, { status: 201 });
   } catch (error) {
-    // Handle duplicate short error
     if (error.code === 11000) {
-      return NextResponse.json({ error: "Short code already exists" }, { status: 409 });
+      return NextResponse.json({ error: "That alias is already in use. Please choose another." }, { status: 409 });
     }
-
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    console.error("URL creation error:", error);
+    return NextResponse.json({ error: "Unable to create the alias right now." }, { status: 500 });
   }
-};
+}
